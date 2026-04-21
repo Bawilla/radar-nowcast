@@ -13,6 +13,11 @@ import os
 import time
 from pathlib import Path
 
+# Prevents a Windows access-violation in PyTorch's OpenMP thread pool
+# when mixed with numpy 2.x.  Must be set before importing torch.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -51,11 +56,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="data/processed", help="Processed frames directory")
     parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--in-steps", type=int, default=12)
     parser.add_argument("--out-steps", type=int, default=6)
-    parser.add_argument("--base-channels", type=int, default=32)
+    parser.add_argument("--base-channels", type=int, default=16)
+    parser.add_argument("--stride", type=int, default=3, help="Keep every Nth frame (3 = 30-min cadence)")
     parser.add_argument("--workers", type=int, default=0, help="DataLoader workers (0=main process)")
     parser.add_argument("--checkpoint-dir", default="checkpoints")
     args = parser.parse_args()
@@ -65,8 +71,8 @@ def main():
 
     # Scale up modestly if GPU is available
     if device.type == "cuda":
-        args.batch_size = min(args.batch_size * 2, 16)
-        args.base_channels = 48
+        args.batch_size = min(args.batch_size * 4, 16)
+        args.base_channels = 32
         print(f"GPU detected — batch_size={args.batch_size}, base_channels={args.base_channels}")
 
     print("Loading dataset …")
@@ -74,6 +80,7 @@ def main():
         args.data,
         in_steps=args.in_steps,
         out_steps=args.out_steps,
+        stride=args.stride,
     )
     print(f"  Train: {len(train_ds)} windows  |  Val: {len(val_ds)} windows")
 
@@ -95,7 +102,7 @@ def main():
 
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimiser, patience=3, factor=0.5, verbose=True
+        optimiser, patience=3, factor=0.5
     )
     criterion = nn.MSELoss()
 

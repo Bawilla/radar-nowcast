@@ -1,9 +1,17 @@
 """
-Download and preprocess DWD RADOLAN-RW hourly composites.
+Download and preprocess DWD RADOLAN-RW composites.
 
-RADOLAN-RW: hourly rain-rate composite, ~1 km grid, 900x900 pixels covering Germany.
-We download a configurable date range, crop to a 256x256 sub-region, and save each
-frame as a compressed NumPy array.
+DWD archive format (as of 2025):
+  Historical: monthly *plain* tar at
+    .../historical/bin/{YYYY}/RW{YYYYMM}.tar.gz   (despite the .tar.gz name,
+                                                    the outer file is a plain tar)
+  Each monthly tar contains per-day gzip-compressed tars:
+    RW_YYYYMMDD.tar.gz
+  Each daily tar contains raw RADOLAN binary files (not gzip-compressed):
+    raa01-rw_10000-YYMMDDHHMM-dwd---bin
+
+Temporal resolution: 10 minutes (144 files per day).
+We save EVERY frame, giving the dataset module flexibility to subsample.
 
 Usage:
     python data/prepare.py --start 2023-06-01 --end 2023-06-14 --out data/processed
@@ -11,169 +19,189 @@ Usage:
 
 import argparse
 import gzip
-import os
-import struct
+import io
 import sys
-from datetime import datetime, timedelta
+import tarfile
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
 import requests
 from tqdm import tqdm
 
-# DWD open-data base URL for RADOLAN-RW historical hourly files.
-# Files are stored under: /climate_environment/CDC/grids_germany/hourly/radolan/recent/bin/
-# and historical: /climate_environment/CDC/grids_germany/hourly/radolan/historical/bin/<YYYY>/
-DWD_BASE = "https://opendata.dwd.de/climate_environment/CDC/grids_germany/hourly/radolan"
+DWD_HISTORICAL = (
+    "https://opendata.dwd.de/climate_environment/CDC/"
+    "grids_germany/hourly/radolan/historical/bin"
+)
 
-# RADOLAN-RW grid dimensions
 RADOLAN_ROWS = 900
 RADOLAN_COLS = 900
-
-# Crop region: centre of Germany, 256x256 pixels starting at (row 322, col 322)
 CROP_ROW = 322
 CROP_COL = 322
 CROP_SIZE = 256
-
-# Rain-rate conversion: RADOLAN stores 1/10 mm/h units as int16 (0..4095 = 0..409.5 mm/h)
-# Values >= 4096 are "no-data" flags (DWD documentation §5.2)
 RADOLAN_SCALE = 0.1
 NODATA_THRESHOLD = 4096
 
 
-def radolan_url(dt: datetime) -> str:
-    """Return the DWD open-data URL for the RADOLAN-RW file at datetime dt."""
-    year = dt.strftime("%Y")
-    yearmonth = dt.strftime("%Y%m")
-    filename = f"RW_{yearmonth}{dt.strftime('%d%H%M')}-dwd---bin.gz"
-    # Historical archive path
-    return f"{DWD_BASE}/historical/bin/{year}/{yearmonth}/raa01-rw_10000-{dt.strftime('%y%m%d%H%M')}-dwd---bin.gz"
-
-
 def parse_radolan_binary(data: bytes) -> np.ndarray:
-    """
-    Parse a RADOLAN binary payload (after gunzip) into a float32 array (mm/h).
-
-    RADOLAN binary format (DWD spec, §5):
-    - ASCII header of variable length, terminated by 0x03
-    - Packed int16 little-endian data, row-major, 900*900 values
-    """
-    # Find end of ASCII header (ETX = 0x03)
+    """Parse raw RADOLAN binary → float32 mm/h (900×900)."""
     etx = data.index(0x03)
-    header = data[:etx].decode("ascii", errors="replace")
     raw = data[etx + 1 :]
-
-    n_pixels = RADOLAN_ROWS * RADOLAN_COLS
-    expected_bytes = n_pixels * 2
-    if len(raw) < expected_bytes:
-        raise ValueError(
-            f"Payload too short: got {len(raw)} bytes, expected {expected_bytes}"
-        )
-
-    arr = np.frombuffer(raw[:expected_bytes], dtype="<i2").astype(np.float32)
+    n = RADOLAN_ROWS * RADOLAN_COLS
+    if len(raw) < n * 2:
+        raise ValueError(f"Too short: {len(raw)} bytes")
+    arr = np.frombuffer(raw[: n * 2], dtype="<i2").astype(np.float32)
     arr = arr.reshape(RADOLAN_ROWS, RADOLAN_COLS)
-
-    # Mask no-data and convert to mm/h
-    nodata_mask = arr >= NODATA_THRESHOLD
-    arr = arr * RADOLAN_SCALE
-    arr[nodata_mask] = 0.0  # treat missing as zero rain (conservative)
-    return arr
+    arr[arr >= NODATA_THRESHOLD] = 0.0
+    return arr * RADOLAN_SCALE
 
 
-def download_frame(dt: datetime, raw_dir: Path) -> Path | None:
-    """Download one RADOLAN-RW hourly frame; return local .gz path or None on failure."""
-    url = radolan_url(dt)
-    filename = url.split("/")[-1]
-    local_gz = raw_dir / filename
-
-    if local_gz.exists():
-        return local_gz
-
+def ts_from_name(name: str) -> str | None:
+    """Extract YYMMDDHHMM from 'raa01-rw_10000-YYMMDDHHMM-dwd---bin'."""
     try:
-        resp = requests.get(url, timeout=60)
-        if resp.status_code == 404:
-            # Try alternate URL pattern (recent archive)
-            alt_url = (
-                f"{DWD_BASE}/recent/bin/"
-                f"raa01-rw_10000-{dt.strftime('%y%m%d%H%M')}-dwd---bin.gz"
-            )
-            resp = requests.get(alt_url, timeout=60)
+        stem = Path(name).stem
+        parts = stem.split("-")
+        ts = parts[2]
+        return ts if len(ts) == 10 and ts.isdigit() else None
+    except (IndexError, AttributeError):
+        return None
+
+
+def download_monthly_tar(year: int, month: int, raw_dir: Path) -> Path | None:
+    ym = f"{year:04d}{month:02d}"
+    filename = f"RW{ym}.tar.gz"
+    local = raw_dir / filename
+    if local.exists() and local.stat().st_size > 1_000_000:
+        print(f"  Cached: {filename}")
+        return local
+
+    url = f"{DWD_HISTORICAL}/{year:04d}/{filename}"
+    print(f"  Downloading {filename} from DWD …")
+    try:
+        resp = requests.get(url, timeout=600, stream=True)
         resp.raise_for_status()
+        total = int(resp.headers.get("content-length", 0))
+        buf = io.BytesIO()
+        with tqdm(total=total, unit="B", unit_scale=True, desc=f"  {filename}", leave=False) as pbar:
+            for chunk in resp.iter_content(chunk_size=1 << 20):
+                buf.write(chunk)
+                pbar.update(len(chunk))
+        local.write_bytes(buf.getvalue())
+        return local
     except requests.RequestException as exc:
-        print(f"  WARN: failed to download {dt.isoformat()} — {exc}", file=sys.stderr)
+        print(f"  ERROR: {exc}", file=sys.stderr)
         return None
 
-    local_gz.write_bytes(resp.content)
-    return local_gz
 
+def process_monthly_tar(tar_path: Path, out_dir: Path, days_wanted: set[date]) -> tuple[int, int]:
+    """
+    Extract frames for requested days from the DWD monthly nested-tar archive.
 
-def process_frame(gz_path: Path, out_dir: Path) -> Path | None:
-    """Decompress, parse, crop, and save one frame as .npy; return path or None."""
-    stem = gz_path.stem  # e.g. raa01-rw_10000-2306010050-dwd---bin
-    npy_path = out_dir / (stem + ".npy")
-    if npy_path.exists():
-        return npy_path
+    Structure: plain tar → per-day .tar.gz → raw RADOLAN binary files.
+    Returns (n_ok, n_failed).
+    """
+    ok = failed = 0
 
-    try:
-        with gzip.open(gz_path, "rb") as f:
-            raw = f.read()
-        arr = parse_radolan_binary(raw)
-        cropped = arr[CROP_ROW : CROP_ROW + CROP_SIZE, CROP_COL : CROP_COL + CROP_SIZE]
-        np.save(npy_path, cropped.astype(np.float32))
-        return npy_path
-    except Exception as exc:
-        print(f"  WARN: failed to process {gz_path.name} — {exc}", file=sys.stderr)
-        return None
+    # Outer: plain tar (not gzip despite .tar.gz extension)
+    with tarfile.open(tar_path, "r:") as outer:
+        day_members = {m.name: m for m in outer.getmembers() if m.name.endswith(".tar.gz")}
+        for day_filename, day_member in tqdm(
+            sorted(day_members.items()), desc=f"  {tar_path.stem}", unit="day", leave=False
+        ):
+            # Parse day from filename like 'RW_20230604.tar.gz'
+            try:
+                day_str = Path(day_filename).stem.replace("RW_", "").replace(".tar", "")
+                d = date(int(day_str[:4]), int(day_str[4:6]), int(day_str[6:8]))
+            except (ValueError, IndexError):
+                continue
+
+            if d not in days_wanted:
+                continue
+
+            f = outer.extractfile(day_member)
+            if f is None:
+                continue
+            day_bytes = f.read()
+
+            try:
+                with tarfile.open(fileobj=io.BytesIO(day_bytes), mode="r:gz") as inner:
+                    for frame_member in inner.getmembers():
+                        ts = ts_from_name(frame_member.name)
+                        if ts is None:
+                            continue
+                        npy_path = out_dir / f"rw_{ts}.npy"
+                        if npy_path.exists():
+                            ok += 1
+                            continue
+                        ff = inner.extractfile(frame_member)
+                        if ff is None:
+                            continue
+                        raw = ff.read()
+                        # Files inside daily tar are raw RADOLAN binary (not gzip'd)
+                        try:
+                            arr = parse_radolan_binary(raw)
+                        except Exception as exc:
+                            print(f"    WARN parse {ts}: {exc}", file=sys.stderr)
+                            failed += 1
+                            continue
+                        cropped = arr[CROP_ROW : CROP_ROW + CROP_SIZE, CROP_COL : CROP_COL + CROP_SIZE]
+                        np.save(npy_path, cropped.astype(np.float32))
+                        ok += 1
+            except Exception as exc:
+                print(f"  WARN day {d}: {exc}", file=sys.stderr)
+                failed += 1
+
+    return ok, failed
 
 
 def main():
     parser = argparse.ArgumentParser(description="Download and preprocess RADOLAN-RW data")
     parser.add_argument("--start", required=True, help="Start date YYYY-MM-DD")
     parser.add_argument("--end", required=True, help="End date YYYY-MM-DD (inclusive)")
-    parser.add_argument("--out", default="data/processed", help="Output directory for .npy frames")
-    parser.add_argument("--raw", default="data/raw", help="Cache directory for raw .gz files")
+    parser.add_argument("--out", default="data/processed")
+    parser.add_argument("--raw", default="data/raw")
     args = parser.parse_args()
 
-    start = datetime.strptime(args.start, "%Y-%m-%d")
-    end = datetime.strptime(args.end, "%Y-%m-%d") + timedelta(hours=23)
+    start = date.fromisoformat(args.start)
+    end = date.fromisoformat(args.end)
 
     raw_dir = Path(args.raw)
     out_dir = Path(args.out)
     raw_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Generate hourly timestamps
-    timestamps = []
+    # Build set of requested dates
+    days_wanted: set[date] = set()
     cur = start
     while cur <= end:
-        timestamps.append(cur)
-        cur += timedelta(hours=1)
+        days_wanted.add(cur)
+        cur += timedelta(days=1)
 
-    print(f"Downloading {len(timestamps)} RADOLAN-RW frames ({args.start} – {args.end})")
-    print(f"  Raw cache : {raw_dir.resolve()}")
-    print(f"  Processed : {out_dir.resolve()}")
-    print(f"  Crop      : {CROP_SIZE}x{CROP_SIZE} @ row={CROP_ROW}, col={CROP_COL}")
+    # Identify months needed
+    months: set[tuple[int, int]] = {(d.year, d.month) for d in days_wanted}
 
-    ok, failed = 0, 0
-    for dt in tqdm(timestamps, unit="frame"):
-        gz = download_frame(dt, raw_dir)
-        if gz is None:
-            failed += 1
+    print(f"Fetching {len(days_wanted)} days ({args.start} – {args.end}), {len(months)} monthly archive(s)")
+    print(f"  Raw  : {raw_dir.resolve()}")
+    print(f"  Out  : {out_dir.resolve()}")
+    print(f"  Crop : {CROP_SIZE}×{CROP_SIZE} @ row={CROP_ROW}, col={CROP_COL}")
+    print(f"  Note : Each day has 144 frames (10-min cadence)")
+    print()
+
+    total_ok = total_failed = 0
+    for year, month in sorted(months):
+        tar_path = download_monthly_tar(year, month, raw_dir)
+        if tar_path is None:
+            total_failed += len([d for d in days_wanted if d.year == year and d.month == month]) * 144
             continue
-        npy = process_frame(gz, out_dir)
-        if npy is None:
-            failed += 1
-        else:
-            ok += 1
+        ok, failed = process_monthly_tar(tar_path, out_dir, days_wanted)
+        total_ok += ok
+        total_failed += failed
 
-    print(f"\nDone. {ok} frames saved, {failed} failed.")
-    if failed > 0:
-        print(
-            "  Some frames are missing (typical for RADOLAN archive gaps). "
-            "The dataset loader skips missing frames automatically."
-        )
-    if ok == 0:
-        print("ERROR: no frames downloaded. Check network access to opendata.dwd.de", file=sys.stderr)
+    n_saved = len(list(out_dir.glob("rw_*.npy")))
+    print(f"\nDone. {total_ok} frames saved ({total_failed} failed).  Total .npy files: {n_saved}")
+
+    if n_saved == 0:
+        print("ERROR: no frames saved. Check network/DWD access.", file=sys.stderr)
         sys.exit(1)
 
 

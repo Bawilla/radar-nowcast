@@ -8,8 +8,12 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import torch
 from torch.utils.data import DataLoader
@@ -52,15 +56,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="data/processed")
     parser.add_argument("--checkpoint", default="checkpoints/best_model.pt")
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--stride", type=int, default=6)
     parser.add_argument("--results-dir", default="results")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    _, _, test_ds = split_dataset(args.data, in_steps=12, out_steps=6)
+    _, _, test_ds = split_dataset(args.data, in_steps=12, out_steps=6, stride=args.stride)
     print(f"Test windows: {len(test_ds)}")
 
     loader = DataLoader(
