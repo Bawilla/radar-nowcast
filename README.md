@@ -88,13 +88,13 @@ decoder. Output is passed through Sigmoid to stay in [0, 1].
 
 ![Sample prediction grid](results/sample_predictions.png)
 
-*Rows: Ground Truth, Persistence, Optical Flow, U-Net. Columns: lead times +1 h … +6 h (selected). Sample from 2023-06-30 04:00 UTC, mean rain 0.39 mm/h. Colour scale: PowerNorm(γ=0.5), 0–15 mm/h — sqrt-stretch makes light rain (< 1 mm/h) visible. Optical flow preserves cell structure; U-Net outputs are near-uniform (MSE blurring).*
+*Rows: Ground Truth, Persistence, Optical Flow, U-Net. Columns: lead times +1 h, +2 h, +3 h, +6 h. Sample from 2023-06-30 04:00 UTC, mean rain 0.39 mm/h. Colour scale: PowerNorm(γ=0.5), 0–15 mm/h — sqrt-stretch makes light rain (< 1 mm/h) visible without saturating heavy rain. Persistence and optical flow propagate sharp cell edges; optical flow is notably crisper at +1 h. U-Net output range is only 0.06–1.02 mm/h (normalised 0.002–0.034, confirmed by diagnostic run) — a smooth, spatially non-uniform near-zero map that reflects the average training-set rain distribution encoded in BatchNorm statistics rather than the actual input. This is the MSE-collapse pathology: the model never exceeds the 1 mm/h detection threshold across all 91 test windows.*
 
 ### CSI vs lead time
 
 ![CSI vs lead time](results/csi_vs_leadtime.png)
 
-*Critical Success Index at thresholds 1, 4, and 8 mm/h across the 6 forecast lead steps (+1 h … +6 h). Optical flow is strongest at +1 h and degrades with lead time as the constant-velocity assumption breaks down. U-Net CSI is ~0 at all thresholds — a consequence of MSE-induced output blurring.*
+*Critical Success Index at thresholds 1, 4, and 8 mm/h across the 6 forecast lead steps (+1 h … +6 h). Optical flow is strongest at +1 h and degrades with lead time as the constant-velocity assumption breaks down. Persistence CSI decays more slowly because it never introduces new false alarms. U-Net CSI is ~0 at all thresholds and all lead times — its output never exceeds 0.034 normalised (1.02 mm/h) regardless of input, so it never generates a true positive at any threshold.*
 
 ---
 
@@ -107,15 +107,18 @@ decoder. Output is passed through Sigmoid to stay in [0, 1].
   dynamics (fast-moving convective cells) are invisible. The 5-minute RY
   product would be more appropriate for true short-range nowcasting but
   requires more storage and download time.
-- **MSE blurring — the dominant failure mode.** The U-Net learned to predict
-  near-zero everywhere, scoring CSI ≈ 0 at all thresholds while achieving
-  similar MSE to persistence. This is a direct consequence of MSE loss on
-  sparsely-rainy data: the all-zeros prediction minimises squared error when
-  most pixels are dry. The fix is a weighted loss (e.g. mean-absolute-error
-  on rain pixels only, or a threshold-sensitive loss) or a GAN discriminator
-  that penalises blurry outputs — neither of which was in scope here. Optical
-  flow, which preserves sharp cell edges by construction, is the better
-  practical baseline at all CSI thresholds for this dataset.
+- **MSE collapse — the dominant failure mode.** Diagnostic check on the held-out
+  sample (2023-06-30 04:00 UTC, mean rain 0.39 mm/h) confirms the pipeline is
+  correct (clip_max=30 mm/h, no mean/std, Sigmoid head → [0,1]) but the U-Net
+  output range collapses to `[0.002, 0.034]` normalised → `[0.06, 1.02]` mm/h.
+  The model never exceeds the 1 mm/h detection threshold, hence CSI = 0 across
+  all 91 test windows. The spatial pattern in the U-Net panels — a faint,
+  non-uniform near-zero map — is the average training-set rain distribution
+  encoded in BatchNorm running statistics, not a response to the input. Root
+  cause: MSE on sparse-rain data makes predicting a constant near-zero map
+  optimal in expectation. The fix is a weighted or rain-sensitive loss (e.g.
+  pixel-weighted MAE, FSS loss, or a GAN discriminator). Optical flow, which
+  preserves sharp cell edges by construction, is the better practical baseline.
 - **Constant-velocity assumption.** The optical-flow baseline warps with a
   fixed velocity field — accurate for the first 1–2 lead steps, poor for
   longer leads where cells evolve.
