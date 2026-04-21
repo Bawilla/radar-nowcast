@@ -10,9 +10,7 @@ data/processed/
 # Checkpoints
 checkpoints/
 
-# Results (generated; committed only after a real eval run)
-results/metrics.json
-results/sample_predictions.png
+# Results are committed after a real eval run (see results/ directory)
 
 # Python
 __pycache__/
