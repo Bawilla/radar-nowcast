@@ -250,7 +250,37 @@ def main():
     with torch.no_grad():
         p_pers = persistence(sample_x, out_steps=out_steps)
         p_flow = optical_flow_advection(sample_x, out_steps=out_steps)
-        p_unet = model(sample_x.to(device)).cpu() if has_model else torch.zeros_like(sample_y)
+        if has_model:
+            p_unet = model(sample_x.to(device)).cpu()
+            from dataset import CLIP_MAX as _CLIP_MAX
+            p_unet_mmh = p_unet * _CLIP_MAX
+            gt_mmh = sample_y * _CLIP_MAX
+            print(
+                f"\n[DIAG] Normalisation: clip_max={_CLIP_MAX:.1f} mm/h  "
+                f"(no mean/std subtraction)"
+            )
+            print(
+                f"[DIAG] U-Net raw output (normalised [0,1]):  "
+                f"min={p_unet.min():.4f}  max={p_unet.max():.4f}  "
+                f"mean={p_unet.mean():.4f}  std={p_unet.std():.4f}"
+            )
+            print(
+                f"[DIAG] U-Net after denorm (mm/h):           "
+                f"min={p_unet_mmh.min():.4f}  max={p_unet_mmh.max():.4f}  "
+                f"mean={p_unet_mmh.mean():.4f}"
+            )
+            print(
+                f"[DIAG] Ground truth (mm/h):                 "
+                f"min={gt_mmh.min():.4f}  max={gt_mmh.max():.4f}  "
+                f"mean={gt_mmh.mean():.4f}"
+            )
+            print(
+                f"[DIAG] Input (normalised [0,1]):             "
+                f"min={sample_x.min():.4f}  max={sample_x.max():.4f}  "
+                f"mean={sample_x.mean():.4f}"
+            )
+        else:
+            p_unet = torch.zeros_like(sample_y)
 
     # Columns: +1h, +2h, +3h, +6h (indices 0,1,2,5)
     lead_indices = [0, 1, 2, 5]
