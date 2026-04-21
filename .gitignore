@@ -1,0 +1,42 @@
+# Data (raw RADOLAN files can be hundreds of MB)
+data/raw/
+data/processed/
+*.gz
+*.tar
+*.hdf5
+*.h5
+*.nc
+
+# Checkpoints
+checkpoints/
+
+# Results (generated; committed only after a real eval run)
+results/metrics.json
+results/sample_predictions.png
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Environments
+.venv/
+venv/
+env/
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+notebooks/.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
