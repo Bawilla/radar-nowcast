@@ -84,11 +84,17 @@ decoder. Output is passed through Sigmoid to stay in [0, 1].
 
 **Key finding:** Optical flow achieves the best MSE and highest CSI at 4 mm/h. The U-Net scores near-zero CSI — a direct consequence of training with MSE on a rain-dominated regime (only ~25% of pixels are non-zero): the model learns to predict close to zero everywhere, which minimises squared error but misses all rain events. This is the well-known blurring pathology of MSE-trained U-Nets, and is documented in the Limitations section below.
 
-### Sample prediction
+### Sample prediction grid
 
-![Sample prediction vs. baselines](results/sample_predictions.png)
+![Sample prediction grid](results/sample_predictions.png)
 
-*Left to right: last input frame, ground truth (+1 h), persistence, optical flow, U-Net.*
+*Rows: Ground Truth, Persistence, Optical Flow, U-Net. Columns: lead times +1 h … +6 h (selected). Sample from 2023-06-30 04:00 UTC, mean rain 0.39 mm/h. Colour scale: PowerNorm(γ=0.5), 0–15 mm/h — sqrt-stretch makes light rain (< 1 mm/h) visible. Optical flow preserves cell structure; U-Net outputs are near-uniform (MSE blurring).*
+
+### CSI vs lead time
+
+![CSI vs lead time](results/csi_vs_leadtime.png)
+
+*Critical Success Index at thresholds 1, 4, and 8 mm/h across the 6 forecast lead steps (+1 h … +6 h). Optical flow is strongest at +1 h and degrades with lead time as the constant-velocity assumption breaks down. U-Net CSI is ~0 at all thresholds — a consequence of MSE-induced output blurring.*
 
 ---
 
